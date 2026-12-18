@@ -1910,6 +1910,25 @@ class KVCacheConfigurator:
             return disagg.disaggregation_decode_extra_slots
         return 0
 
+    # int32 element size; the table built below is always this dtype.
+    _REQ_TO_TOKEN_ITEMSIZE = 4
+
+    def _req_to_token_pool_bytes(self, max_running_requests: int) -> int:
+        """Bytes ``_build_req_to_token_pool`` allocates for this row count on
+        the plain int32 table (``ReqToTokenPool`` / ``DecodeReqToTokenPool``),
+        including the ``+1`` padding row. Returns 0 for a mamba-ish or DSV4-NPU
+        pool, whose byte layout this formula does not model; those paths keep
+        the table coming out of the post-pool reserve, as before this change.
+        """
+        if self.mambaish_config or (
+            _is_npu and is_deepseek_v4(self.model_config.hf_config)
+        ):
+            return 0
+        rows = self._req_pool_rows(max_running_requests)
+        rows += self._req_pool_pre_alloc_size()
+        row_width = get_req_to_token_row_width(self.model_config.context_len)
+        return (rows + 1) * row_width * self._REQ_TO_TOKEN_ITEMSIZE
+
     def _build_req_to_token_pool(self, *, max_num_reqs: int) -> ReqToTokenPool:
         req_to_token_row_width = get_req_to_token_row_width(
             self.model_config.context_len
@@ -3938,6 +3957,22 @@ class KVCacheConfigurator:
         config.max_running_requests = self.resolve_max_num_reqs(
             config.max_total_num_tokens
         )
+        # The request-to-token table is sized from max_running_requests but
+        # allocated after the KV pool; charge its bytes to the KV budget here
+        # so the pool leaves room for it, instead of the table competing with
+        # the post-pool activation reserve at startup. req_pool_bytes is 0
+        # for a mamba-ish or DSV4-NPU pool (see _req_to_token_pool_bytes),
+        # which skips the correction and keeps their pre-existing behavior.
+        # One pass is enough to not under-reserve: it charges the table at
+        # this (first-pass) row count, which resolve_max_num_reqs's clamping
+        # can only lower on the second pass (never raise), so the charge is
+        # never smaller than the table actually built.
+        req_pool_bytes = self._req_to_token_pool_bytes(config.max_running_requests)
+        if req_pool_bytes:
+            config = self.config_from_budget(max(available_bytes - req_pool_bytes, 0))
+            config.max_running_requests = self.resolve_max_num_reqs(
+                config.max_total_num_tokens
+            )
         budget = self.sparse_kv_budget_plan
         if budget is not None:
             prealloc_rows = self._req_pool_pre_alloc_size() or 0
